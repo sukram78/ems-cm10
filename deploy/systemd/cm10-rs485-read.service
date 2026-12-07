@@ -1,0 +1,28 @@
+[Unit]
+Description=CM10 Growatt RS485 polling and command socket
+Requires=cm10-rs485.service
+After=cm10-rs485.service
+
+[Service]
+User=ems-cm10
+Group=ems-cm10
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/ems-cm10
+Environment=PYTHONPATH=/opt/ems-cm10
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=cm10-rs485-telemetry
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=cm10-soc cm10-rs485-history
+StateDirectoryMode=0700
+ExecStart=/opt/ems-cm10/.venv/bin/python -m cm10.rs485_telemetry --output /run/cm10-rs485-telemetry/current.json
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+DevicePolicy=closed
+DeviceAllow=/dev/cm10-rs485 rw
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

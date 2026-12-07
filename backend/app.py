@@ -1,0 +1,658 @@
+"""
+Main application entry point for the BESS management system.
+"""
+
+import json
+import os
+import threading
+import traceback
+from contextlib import asynccontextmanager
+
+import log_config as _  # noqa: F401
+
+# Import endpoints router
+from api import router as endpoints_router
+from api_conversion import build_system_settings
+from apscheduler.events import EVENT_JOB_MISSED
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from loguru import logger
+
+# Import BESS system modules
+from core.bess import time_utils
+from core.bess.battery_system_manager import BatterySystemManager
+from core.bess.ha_api_controller import HomeAssistantAPIController
+from core.bess.settings_store import SettingsStore
+
+# Get ingress prefix from environment variable
+INGRESS_PREFIX = os.environ.get("INGRESS_PREFIX", "")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Lifespan manager for FastAPI app."""
+    # Startup
+    routes = []
+    for route in app.routes:
+        path = getattr(route, "path", getattr(route, "mount_path", "Unknown path"))
+        methods = getattr(route, "methods", None)
+        if methods is not None:
+            routes.append(f"{path} - {methods}")
+        else:
+            routes.append(f"{path} - Mounted route or no methods")
+    logger.info(f"Registered routes: {routes}")
+
+    yield
+
+    if bess_controller.scheduler.running:
+        bess_controller.scheduler.shutdown(wait=False)
+    bess_controller.optimizer_process.close()
+
+
+# Create FastAPI app with correct root_path
+app = FastAPI(root_path=INGRESS_PREFIX, lifespan=lifespan)
+
+
+# Add global exception handler to prevent server restarts
+@app.exception_handler(Exception)
+async def global_exception_handler(request, exc):
+    # Get the full stack trace
+    tb_str = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    error_msg = "".join(tb_str)
+
+    # Log the full error details
+    logger.error(f"Unhandled exception: {exc!s}")
+    logger.error(f"Request path: {request.url.path}")
+    logger.error(f"Stack trace:\n{error_msg}")
+
+    # Return a 500 response but keep the server running
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": str(exc),
+            "type": str(type(exc).__name__),
+            "message": "The server encountered an internal error but is still running.",
+        },
+    )
+
+
+# Now that logger patching is complete, log the ingress prefix
+logger.info(f"Ingress prefix: {INGRESS_PREFIX}")
+
+# Configure CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Mount static files for the various paths
+static_directory = "/app/frontend"
+if os.path.exists(static_directory):
+    # Root path assets
+    app.mount(
+        "/assets", StaticFiles(directory=f"{static_directory}/assets"), name="assets"
+    )
+
+# Include the router from endpoints.py
+app.include_router(endpoints_router)
+
+
+class BESSController:
+    def __init__(self):
+        """Initialize the BESS Controller."""
+        # Startup state: set to True once start() completes.  Until then,
+        # API endpoints return an "initializing" response so the UI can show
+        # a spinner instead of an error.  startup_status holds a human-readable
+        # description of the current step for live progress display.
+        self.startup_complete = False
+        self.startup_status = ""
+
+        # Environment variables are injected by HA Supervisor (production)
+        # or docker-compose (development).
+
+        # Load all settings as early as possible
+        options = self._load_options()
+        if not options:
+            logger.warning("No configuration options found, using defaults")
+            options = {}
+
+        # Unified settings store — BESS-managed persistent settings
+        self.settings_store = SettingsStore()
+        self.settings_store.load(options)
+        if os.environ.get("BESS_CM10_STANDALONE") == "1":
+            from cm10.shadow_io import configure_local_settings
+
+            configure_local_settings(self.settings_store)
+
+        # Build a merged options view: InfluxDB from options.json, everything
+        # else from bess_settings.json (the store takes precedence).
+        merged = dict(options)
+        for section, value in self.settings_store.data.items():
+            merged[section] = value
+
+        # Initialize Home Assistant API Controller with a live settings_store
+        # reference, so ha_controller.sensors always reads the active
+        # platform's sensors directly — no manually-synced cache (#334).
+        growatt_config = merged.get("growatt", {})
+        growatt_device_id = growatt_config.get("device_id")
+        inverter_config = merged.get("inverter", {})
+        huawei_device_id = inverter_config.get("device_id")
+        self.ha_controller = self._init_ha_controller(
+            self.settings_store,
+            growatt_device_id,
+            huawei_device_id,
+            self.settings_store.get_service_domain(),
+            self.settings_store.get_grid_power_polarity(),
+            self.settings_store.get_battery_power_polarity(),
+        )
+
+        # Enable test mode from environment variable OR persisted demo_mode setting.
+        # Environment variable takes precedence (for dev/CI use).
+        env_test_mode = os.environ.get("HA_TEST_MODE", "false").lower() in (
+            "true",
+            "1",
+            "yes",
+        )
+        demo_mode = (getattr(self.ha_controller, 'cm10_transport', False) is not True
+                     and self.settings_store.get_section("demo_mode").get("enabled", False))
+        test_mode = env_test_mode or demo_mode
+        if test_mode:
+            source = "environment" if env_test_mode else "demo_mode setting"
+            logger.info(
+                "Enabling test mode (%s) - hardware writes will be simulated", source
+            )
+        self.ha_controller.set_test_mode(test_mode)
+
+        # Extract energy provider configuration
+        energy_provider_config = merged.get("energy_provider", {})
+
+        # Create Battery System Manager with price provider configuration
+        # Let the system manager choose the appropriate price source
+        self.system = BatterySystemManager(
+            self.ha_controller,
+            price_source=None,  # Let system manager auto-select based on config
+            energy_provider_config=energy_provider_config,
+            addon_options=merged,
+        )
+
+        if getattr(self.ha_controller, "cm10_transport", False) is True:
+            timezone_name = os.environ.get("TZ") or "Europe/Stockholm"
+            time_utils.set_timezone(timezone_name)
+            logger.info(f"Timezone set from CM10: {timezone_name}")
+        else:
+            try:
+                timezone_name = self.ha_controller.get_ha_config()["time_zone"]
+                time_utils.set_timezone(timezone_name)
+                logger.info(f"Timezone set from HA: {timezone_name}")
+            except Exception as e:
+                logger.warning(f"Could not read timezone from HA, using default: {e}")
+
+        # Create scheduler with increased misfire grace time to avoid unnecessary warnings
+        self.scheduler = BackgroundScheduler(
+            {
+                "apscheduler.executors.default": {
+                    "class": "apscheduler.executors.pool:ThreadPoolExecutor",
+                    "max_workers": "20",
+                },
+                "apscheduler.job_defaults": {
+                    "misfire_grace_time": 30  # Allow 30 seconds of misfire before warning
+                },
+            }
+        )
+
+        # Apply all settings to the system immediately (skip on fresh install
+        # where the system has no inverter configured — settings will be applied
+        # when the user completes the setup wizard).
+        if self.system.is_configured:
+            self._apply_settings(merged)
+
+        from core.bess.optimizer_worker import OptimizerProcess
+        self.optimizer_process = OptimizerProcess()
+        self.system.optimizer_runner = self.optimizer_process
+        logger.info("BESS Controller initialized with early settings loading")
+
+    def _init_ha_controller(
+        self,
+        settings_store,
+        growatt_device_id=None,
+        huawei_device_id=None,
+        service_domain=None,
+        grid_power_polarity=None,
+        battery_power_polarity=None,
+    ):
+        """Initialize Home Assistant API controller based on environment.
+
+        Args:
+            settings_store: Live settings store backing ha_controller.sensors.
+            growatt_device_id: Growatt device ID for TOU segment operations.
+            huawei_device_id: Huawei device ID for battery operations.
+            service_domain: HA integration domain for vendor service calls.
+            grid_power_polarity: Sign convention for a platform whose
+                import_power/export_power share one signed entity.
+            battery_power_polarity: Sign convention for a platform whose
+                battery charge/discharge power share one signed entity.
+        """
+        if os.environ.get("BESS_CM10_STANDALONE") == "1":
+            from cm10.shadow_io import CM10LocalController
+
+            logger.info("Starting the local CM10 controller")
+            return CM10LocalController(settings_store=settings_store)
+
+        # Home Assistant Supervisor exposes SUPERVISOR_TOKEN to apps.
+        # HASSIO_TOKEN is retained only as a legacy fallback; HA_TOKEN is used
+        # by local/dev environments.
+        ha_token = (
+            os.getenv("SUPERVISOR_TOKEN")
+            or os.getenv("HASSIO_TOKEN")
+            or os.environ.get("HA_TOKEN", "")
+        )
+        ha_url = os.environ.get("HA_URL", "http://supervisor/core")
+
+        logger.info(
+            "Initializing HA controller with %d sensor configurations",
+            len(settings_store.get_active_sensors()),
+        )
+
+        controller_class = HomeAssistantAPIController
+        if os.environ.get("BESS_SHADOW_MODE", "").lower() in ("1", "true", "yes"):
+            from cm10.shadow_io import ShadowHomeAssistantController
+
+            controller_class = ShadowHomeAssistantController
+            logger.warning("CM10 transport: HA writes blocked; local Modbus commands require explicit commissioning")
+
+        return controller_class(
+            ha_url=ha_url,
+            token=ha_token,
+            settings_store=settings_store,
+            growatt_device_id=growatt_device_id,
+            huawei_device_id=huawei_device_id,
+            service_domain=service_domain,
+            grid_power_polarity=grid_power_polarity,
+            battery_power_polarity=battery_power_polarity,
+        )
+
+    def _load_options(self):
+        """Load InfluxDB options from /data/options.json.
+
+        In production: /data/options.json provided by Home Assistant add-on system.
+        Contains only the influxdb section — all operational settings live in
+        /data/bess_settings.json managed by SettingsStore.
+        """
+        options_json = "/data/options.json"
+
+        if os.path.isfile(options_json):
+            try:
+                with open(options_json, encoding="utf-8") as f:
+                    options = json.load(f)
+                    logger.info(f"Loaded options from {options_json}")
+            except Exception as e:
+                logger.error(f"Error loading options from {options_json}: {e!s}")
+                raise RuntimeError(
+                    f"Failed to load configuration from {options_json}. " f"Error: {e}"
+                ) from e
+        else:
+            logger.info(
+                f"No configuration file at {options_json}, starting with defaults"
+            )
+            options = {}
+
+        return options
+
+    def refresh_service_domain(self) -> None:
+        """Sync the live ha_controller.service_domain from persisted settings.
+
+        Like ha_controller.sensors, this is a plain copy taken at init — an
+        inverter platform switch changes which vendor domain the platform
+        resolves to, and an explicit inverter.service_domain override
+        changes it directly. Call this after any settings mutation that can
+        touch the inverter section, or vendor service calls keep targeting
+        the previous integration until the next restart.
+        """
+        self.ha_controller.service_domain = self.settings_store.get_service_domain()
+
+    def refresh_power_polarities(self) -> None:
+        """Sync both live signed-sensor polarities from persisted settings.
+
+        Like service_domain, these are plain copies taken at init — an
+        inverter platform switch changes which sign conventions (if any)
+        apply to a shared signed grid-power sensor (#475/#438) and to a
+        shared signed battery-power sensor (#542). Call this after any
+        settings mutation that can touch the inverter section.
+        """
+        self.ha_controller.grid_power_polarity = (
+            self.settings_store.get_grid_power_polarity()
+        )
+        self.ha_controller.battery_power_polarity = (
+            self.settings_store.get_battery_power_polarity()
+        )
+
+    def apply_discovered_config(
+        self,
+        sensor_map: dict,
+        nordpool_area: str | None = None,
+        nordpool_config_entry_id: str | None = None,
+        growatt_device_id: str | None = None,
+        huawei_device_id: str | None = None,
+    ) -> None:
+        """Persist discovered config and apply it to the running controller.
+
+        Args:
+            sensor_map: dict mapping bess_sensor_key → entity_id
+            nordpool_area: Nordpool price area (e.g. "SE4")
+            nordpool_config_entry_id: HA config entry ID for Nordpool integration
+            growatt_device_id: HA device registry ID for Growatt device
+            huawei_device_id: HA device registry ID for Huawei battery device
+        """
+        self.settings_store.apply_discovered(
+            sensor_map=sensor_map,
+            nordpool_area=nordpool_area,
+            nordpool_config_entry_id=nordpool_config_entry_id,
+            growatt_device_id=growatt_device_id,
+            huawei_device_id=huawei_device_id,
+        )
+
+        # ha_controller.sensors is a live settings_store view (#334) — the
+        # settings_store.apply_discovered() call above is already enough for
+        # BESS to start using the newly discovered sensors immediately.
+        if growatt_device_id:
+            self.ha_controller.growatt_device_id = growatt_device_id
+        if huawei_device_id:
+            self.ha_controller.huawei_device_id = huawei_device_id
+        if nordpool_area:
+            self.system.price_manager.area = nordpool_area
+            self.system.price_manager.clear_cache()
+        if nordpool_config_entry_id:
+            from core.bess.official_nordpool_source import OfficialNordpoolSource
+
+            price_source = self.system.price_manager.price_source
+            if isinstance(price_source, OfficialNordpoolSource):
+                price_source.config_entry_id = nordpool_config_entry_id
+
+    def start_scheduler(self) -> None:
+        """Start the periodic scheduler if it is not already running.
+
+        Called from ``start()`` during normal startup and from the setup-wizard
+        endpoint on a fresh install once the system becomes configured.
+        """
+        if self.scheduler.running:
+            return
+        self._init_scheduler_jobs()
+        logger.info("Scheduler started")
+
+    def _on_job_missed(self, event) -> None:
+        """Surface a coalesced scheduler misfire that would otherwise be silent.
+
+        APScheduler's default coalesce=True drops a missed fire time with no
+        log line at all (issue #403) — for update_schedule_quarterly this
+        permanently lost a period's actuals with no trace it ever happened.
+        Scoped to that job only; other jobs' misfires are not this issue.
+        """
+        if event.job_id != "update_schedule_quarterly":
+            return
+        logger.warning(
+            f"Scheduled job '{event.job_id}' missed its "
+            f"{event.scheduled_run_time:%H:%M} run — previous run still busy, "
+            "misfire coalesced away"
+        )
+        self.system.record_scheduler_misfire(
+            job_id=event.job_id,
+            scheduled_run_time=event.scheduled_run_time,
+        )
+
+    def _init_scheduler_jobs(self):
+        """Configure scheduler jobs."""
+
+        def guarded_job(function, *args, **kwargs):
+            if getattr(self.system.controller, "standalone", False) is True:
+                return self.scheduler.add_job(function, *args, **kwargs)
+
+            def guarded():
+                availability = self.system.controller.availability
+                if availability.paused is True:
+                    return
+                return function()
+
+            guarded.__wrapped__ = function
+            guarded.__name__ = getattr(function, "__name__", "guarded_job")
+            return self.scheduler.add_job(guarded, *args, **kwargs)
+
+        # Quarterly schedule update (every 15 minutes: 0, 15, 30, 45)
+        def update_schedule_quarterly():
+            now = time_utils.now()
+            current_period = time_utils.period_index_in_day(now)
+            self.system.update_battery_schedule(current_period=current_period)
+
+        guarded_job(
+            update_schedule_quarterly,
+            CronTrigger(minute="0,15,30,45"),
+            id="update_schedule_quarterly",
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+        self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
+
+        # Refresh prices off the hardware-control path. CM10's direct source
+        # opens its next-day fetch window at 14:00 Swedish time; use quarter
+        # boundaries so the first refresh hits that time. The optimizer can
+        # keep using cached prices while the refresh runs.
+        controller = self.system.controller
+        direct_nordpool = getattr(controller, "standalone", False) is True or (
+            getattr(controller, 'cm10_transport', False) is True
+            and os.environ.get('BESS_DIRECT_NORDPOOL') == '1')
+        price_trigger = (
+            CronTrigger(minute="0,15,30,45", timezone="Europe/Stockholm")
+            if direct_nordpool else CronTrigger(minute="5,20,35,50")
+        )
+        guarded_job(
+            self.system.refresh_prices,
+            price_trigger,
+            id="refresh_prices",
+            misfire_grace_time=30,
+        )
+
+        # Next day preparation (daily at 23:55)
+        def prepare_next_day():
+            now = time_utils.now()
+            current_period = time_utils.period_index_in_day(now)
+            self.system.update_battery_schedule(
+                current_period=current_period, prepare_next_day=True
+            )
+
+        guarded_job(
+            prepare_next_day,
+            CronTrigger(hour=23, minute=55),
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+
+        # Charging power adjustment (every 5 minutes)
+        guarded_job(
+            self.system.adjust_charging_power,
+            CronTrigger(minute="*/5"),
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+
+        # Discharge inhibit monitoring (every minute)
+        guarded_job(
+            self.system.apply_discharge_inhibit,
+            CronTrigger(minute="*"),
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+
+        # Live power-sample buffering for InfluxDB-free runtime gap-fill (#387)
+        guarded_job(
+            self.system.sensor_collector.sample_live_power,
+            CronTrigger(minute="*"),
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+
+        # Health check refresh (every 5 minutes) — so the dashboard banner
+        # self-corrects if sensors recover after a transient failure, instead
+        # of only refreshing at startup or on the next settings save.
+        guarded_job(
+            self.system.refresh_health_check,
+            CronTrigger(minute="*/5"),
+            misfire_grace_time=30,  # Allow 30 seconds of misfire before warning
+        )
+
+        # Give BSM access to the scheduler for one-shot retry jobs
+        if getattr(self.system.controller, "cm10_transport", False) is True:
+            self.scheduler.add_job(
+                self.system.sync_idle_standby,
+                CronTrigger(second="0,30"),
+                id="cm10_idle_standby",
+                max_instances=1,
+                misfire_grace_time=15,
+            )
+        self.system.set_scheduler(self.scheduler)
+
+        if getattr(self.system.controller, "standalone", False) is not True:
+            self.scheduler.add_job(
+                self._recover_ha_connection,
+                CronTrigger(second="0,30"),
+                id="ha_connection_recovery",
+                max_instances=1,
+            )
+        self.scheduler.start()
+
+    def _recover_ha_connection(self):
+        controller = self.system.controller
+        availability = controller.availability
+        if not availability.paused:
+            return
+        try:
+            controller._api_request("get", "/api/")
+            with availability.recovery() as generation:
+                now = time_utils.now()
+                success = self.system.update_battery_schedule(
+                    current_period=time_utils.period_index_in_day(now)
+                )
+                fallback_applied = (
+                    getattr(self.system, "_self_consumption_applied", False) is True
+                )
+                if (success or fallback_applied) and availability.recovered(generation):
+                    controller.failure_tracker.dismiss_by_category("HA_CONNECTION")
+                    self.system.refresh_health_check()
+        except Exception:
+            logger.opt(exception=True).info(
+                "HA recovery deferred; control remains paused"
+            )
+
+    def _apply_settings(self, options):
+        """Apply all settings from the provided options dictionary.
+
+        This consolidates settings application in one place, ensuring settings
+        are applied as early as possible in the initialization process.
+
+        All user-facing settings must be explicitly configured in config.yaml.
+        No fallback defaults are provided to ensure deterministic behavior.
+
+        Args:
+            options: Dictionary containing all configuration options
+        """
+        try:
+            if not options:
+                raise ValueError("Configuration options are required but not provided")
+
+            logger.debug(f"Applying settings: {json.dumps(options, indent=2)}")
+            settings = build_system_settings(options)
+
+            logger.debug(f"Formatted settings: {json.dumps(settings, indent=2)}")
+            self.system.update_settings(settings)
+            logger.info("All settings applied successfully")
+
+        except Exception as e:
+            logger.error(
+                f"CRITICAL: Failed to apply settings from config.yaml: {e}",
+                exc_info=True,
+            )
+            raise RuntimeError(
+                f"Settings application failed - system cannot start safely. "
+                f"Check config.yaml for invalid or missing settings. Error: {e}"
+            ) from e
+
+    def start(self):
+        """Start the scheduler.
+
+        On a fresh install the system is unconfigured — the web server starts
+        but scheduling and hardware control are deferred until the user
+        completes the setup wizard.
+        """
+        self.startup_status = ("Startar CM10..."
+                               if getattr(self.ha_controller, "standalone", False) is True
+                               else "Connecting to Home Assistant...")
+        self.system.start(status_callback=self._update_startup_status)
+
+        if not self.system.is_configured:
+            logger.info(
+                "System unconfigured — scheduler deferred until setup is complete"
+            )
+            self.startup_complete = True
+            return
+
+        self.start_scheduler()
+        self.startup_status = "Running optimization..."
+        now = time_utils.now()
+        current_period = time_utils.period_index_in_day(now)
+        self.system.update_battery_schedule(current_period=current_period)
+        self.startup_complete = True
+
+    def _update_startup_status(self, status: str) -> None:
+        """Callback for BatterySystemManager to report startup progress."""
+        self.startup_status = status
+
+    def start_in_background(self):
+        """Run start() in a background thread so uvicorn can bind immediately.
+
+        On a configured system, start() runs health checks, fetches historical
+        data from InfluxDB, and builds the first schedule — this can take
+        10-60+ seconds.  Running it in a background thread lets the web server
+        start serving immediately.  The dashboard shows an "Initializing"
+        spinner until the schedule is ready.
+        """
+
+        def _run():
+            try:
+                self.start()
+            except Exception:
+                logger.exception("Background startup failed")
+                self.startup_complete = True
+
+        thread = threading.Thread(target=_run, name="bess-startup", daemon=True)
+        thread.start()
+
+
+# Global BESS controller instance
+bess_controller = BESSController()
+bess_controller.start_in_background()
+
+# Get ingress base path, important for Home Assistant ingress
+ingress_base_path = os.environ.get("INGRESS_BASE_PATH", "/local_bess_manager/ingress")
+
+
+# Handle root and ingress paths
+# index.html must not be cached — it contains hashed asset references that
+# change on every build. Without no-cache, Safari and HA ingress may serve a
+# stale index.html that still points to the old JS bundle after an update.
+_INDEX_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+
+@app.get("/")
+async def root_index():
+    logger.info("Root path requested")
+    return FileResponse("/app/frontend/index.html", headers=_INDEX_HEADERS)
+
+
+# All API endpoints are found in api.py and are imported via the router
+# The endpoints router is included in the app instance at the top of this file
+
+
+# SPA catch-all: serve index.html for any path not matched by API or asset routes
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str):
+    return FileResponse("/app/frontend/index.html", headers=_INDEX_HEADERS)

@@ -1,0 +1,37 @@
+{
+  "battery": {
+    "total_capacity": null,
+    "min_soc": null,
+    "max_soc": null,
+    "max_charge_power_kw": null,
+    "max_discharge_power_kw": null,
+    "inverter_max_ac_power_kw": null,
+    "peak_import_limit_kw": null,
+    "peak_export_limit_kw": null,
+    "awake_power_w": null,
+    "awake_modules_total": null,
+    "export_curtailment_enabled": false
+  },
+  "home": {
+    "currency": "SEK",
+    "consumption_strategy": "weather_local",
+    "power_monitoring_enabled": false,
+    "default_hourly": 0.0,
+    "max_fuse_current": null,
+    "voltage": 230,
+    "safety_margin": 0.9,
+    "phase_count": 3
+  },
+  "electricity_price": {
+    "area": null,
+    "markup_rate": null,
+    "vat_multiplier": null,
+    "additional_costs": null,
+    "tax_reduction": null,
+    "spot_multiplier": 1.0,
+    "export_spot_multiplier": 1.0,
+    "use_actual_price": false
+  },
+  "energy_provider": {"provider": "nordpool_official"},
+  "inverter": {"platform": "solax_modbus_growatt_min", "control_mode": "tou"}
+}

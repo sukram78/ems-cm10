@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the local consumption forecast hourly
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*-*-* *:57:00
+Persistent=true
+Unit=cm10-load-forecast.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,32 @@
+[Unit]
+Description=Independent EMS on CM10
+Wants=network-online.target cm10-rs485-read.service
+After=network-online.target cm10-rs485-read.service
+
+[Service]
+User=ems-cm10
+Group=ems-cm10
+WorkingDirectory=/opt/ems-cm10
+Environment=PYTHONPATH=/opt/ems-cm10:/opt/ems-cm10/backend
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=BESS_RS485_SNAPSHOT=/run/rs485/current.json
+Environment=BESS_RS485_COMMAND_SOCKET=/run/rs485/commands.sock
+Environment=BESS_RS485_COMMAND_MODE=preview
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+EnvironmentFile=/etc/ems-cm10/environment
+StateDirectory=ems-cm10
+StateDirectoryMode=0700
+BindPaths=/var/lib/ems-cm10:/data
+BindReadOnlyPaths=/run/cm10-rs485-telemetry:/run/rs485
+BindReadOnlyPaths=/opt/ems-cm10/ui:/app/frontend
+ExecStart=/opt/ems-cm10/.venv/bin/python -m cm10.shadow_app
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=full
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

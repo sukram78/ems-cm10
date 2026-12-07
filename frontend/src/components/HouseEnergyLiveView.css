@@ -1,0 +1,15 @@
+.house-energy{position:relative;overflow:hidden;border-radius:20px;background:#101f30;max-width:1600px;margin-inline:auto;box-shadow:0 6px 25px #0002;color:#f7fbff}
+.house-energy-heading{position:absolute;top:3%;left:3.3%;z-index:1;color:#122b43}
+.house-energy-heading h1{font-size:clamp(18px,1.9vw,28px);font-weight:750;letter-spacing:.06em;text-transform:uppercase;margin:0}
+.house-energy-heading p{font-size:13px;margin-top:3px}
+.house-energy-scene{position:relative;line-height:0}.house-energy-scene img{width:100%;height:auto;display:block}.house-energy-scene svg{position:absolute;inset:0;width:100%;height:100%}
+.house-energy-cards{position:absolute;z-index:1;top:9.2%;left:3.3%;right:3.3%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3.3%}
+.house-energy-card{background:#0d1c2cf0;border:1px solid #ffffff30;border-left-width:4px;border-radius:16px;padding:15px 18px;min-width:0}
+.house-energy-card-title{display:flex;gap:8px;justify-content:space-between;align-items:center;font-size:clamp(10px,.9vw,14px);font-weight:700;letter-spacing:.035em}.house-energy-card-title svg{flex-shrink:0}
+.house-energy-value{font-size:clamp(24px,2.6vw,40px);line-height:1.3;font-weight:650;letter-spacing:-1px;margin-top:6px;white-space:nowrap}
+.house-energy-subtitle{font-size:clamp(11px,.95vw,14px);color:#c2cedb;line-height:1.5}
+.house-energy-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px;padding:15px 22px;font-size:12px;color:#bacada}.house-energy-online{color:#65edac}.house-energy-offline{color:#ffac72}
+.house-energy-moving{animation:ems-energy-flow 2.4s linear infinite}.house-energy-flow.reverse .house-energy-moving{animation-direction:reverse}.house-energy-flow.inactive{opacity:.18}.house-energy-flow.inactive .house-energy-moving{animation:none;display:none}
+@keyframes ems-energy-flow{to{stroke-dashoffset:-62}}
+@media(max-width:900px){.house-energy-heading{position:static;padding:20px 18px 12px;color:#f7fbff}.house-energy-heading p{color:#bacada}.house-energy-cards{position:static;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:0 18px 18px}.house-energy-card-title{font-size:11px}.house-energy-subtitle{font-size:12px}.house-energy-value{font-size:30px}.house-energy-card{padding:12px}.house-energy-footer{padding:15px 18px;align-items:flex-start;flex-direction:column}}
+@media(prefers-reduced-motion:reduce){.house-energy-moving{animation:none}}

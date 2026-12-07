@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure the CM10 RS485 kernel UART
+ConditionPathExists=/dev/cm10-rs485
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/ems-cm10/deploy/cm10-rs485-configure.py
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

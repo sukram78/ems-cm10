@@ -1,0 +1,13 @@
+[Unit]
+Description=Optional CM10 front LED status
+ConditionPathExists=/sys/class/leds/cm10:green:indicator
+ConditionPathExists=/sys/class/leds/cm10:red:indicator
+After=cm10-ems.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/ems-cm10/deploy/cm10-indicator.py /var/lib/ems-cm10/cm10-indicator.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+[Unit]
+Description=Archive consumption and energy counters locally
+Wants=cm10-rs485-read.service
+After=cm10-rs485-read.service
+
+[Service]
+User=ems-cm10
+Group=ems-cm10
+WorkingDirectory=/opt/ems-cm10
+Environment=PYTHONPATH=/opt/ems-cm10:/opt/ems-cm10/backend
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/ems-cm10/environment
+StateDirectory=ems-cm10
+StateDirectoryMode=0700
+BindPaths=/var/lib/ems-cm10:/data
+BindReadOnlyPaths=/run/cm10-rs485-telemetry:/run/rs485
+ExecStart=/opt/ems-cm10/.venv/bin/python -m cm10.local_load_history
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=full
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

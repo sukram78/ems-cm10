@@ -1,0 +1,420 @@
+import { useState, useEffect, useCallback } from 'react';
+import { BatteryLevelChart } from '../components/BatteryLevelChart';
+import { EnergyFlowChart } from '../components/EnergyFlowChart';
+import { BatteryModeTimeline } from '../components/BatteryModeTimeline';
+import { BatterySettings, ElectricitySettings } from '../types';
+import { AlertCircle } from 'lucide-react';
+import EnergyFlowCards from '../components/EnergyFlowCards';
+import SystemStatusCard from '../components/SystemStatusCard';
+import AlertBanner from '../components/AlertBanner';
+import DeprecationBanner from '../components/DeprecationBanner';
+import { RuntimeFailureAlerts } from '../components/RuntimeFailureAlerts';
+import HouseEnergyLiveView from '../components/HouseEnergyLiveView';
+import api from '../lib/api';
+import { useUserPreferences } from '../hooks/useUserPreferences';
+import { useRuntimeFailures } from '../hooks/useRuntimeFailures';
+import { useHealthRecoveries } from '../hooks/useHealthRecoveries';
+
+interface DashboardProps {
+  onLoadingChange: (loading: boolean) => void;
+  settings: BatterySettings & ElectricitySettings;
+}
+
+export default function DashboardPage({
+  onLoadingChange,
+  settings
+}: DashboardProps) {
+  // Define a proper type for dashboard data
+  interface DashboardData {
+    date?: string;
+    // Error handling fields
+    error?: string;
+    message?: string;
+    detail?: string;
+    
+    hourlyData: Array<{
+      hour: number;
+      batterySocEnd?: number;
+      batteryAction?: number;
+      batteryMode?: string;
+      solarProduction?: number;
+      homeConsumption?: number;
+      gridImport?: number;
+      gridImported?: number;
+      gridExport?: number;
+      grid_export?: number;
+      gridExported?: number;
+      batteryCharged?: number;
+      battery_charged?: number;
+      batteryDischarged?: number;
+      battery_discharged?: number;
+      dataSource?: string;
+      data_source?: string;
+      isActual?: boolean;
+      buyPrice?: number;
+      sellPrice?: number;
+      strategicIntent?: string;
+    }>;
+    tomorrowData?: Array<any> | null;
+    currentHour?: number;
+    dataSources?: Record<string, any>;
+    summary?: {
+      gridOnlyCost?: number;  // Updated name
+      optimizedCost?: number;
+      savings?: number;
+    };
+    totals?: Record<string, number>;
+    strategicIntentSummary?: Record<string, number>;
+    actualHoursCount?: number;
+    predictedHoursCount?: number;
+    totalDailySavings?: number;
+    actual_savings_so_far?: number;
+    actual_hours_count?: number;
+    predicted_remaining_savings?: number;
+    predicted_hours_count?: number;
+    batteryCapacity?: number;
+  }
+
+  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [isInitializing, setIsInitializing] = useState(false);
+  const [initStatus, setInitStatus] = useState<string>("");
+  const [isInitialLoad, setIsInitialLoad] = useState(true);
+
+  // User preferences (resolution, etc.)
+  const { dataResolution, showSellPrice, setShowSellPrice } = useUserPreferences();
+
+  const dateParam = undefined;
+
+  // Health summary state for alert banner
+  interface HealthSummary {
+    hasCriticalErrors: boolean;
+    hasWarnings: boolean;
+    criticalIssues: Array<{
+      component: string;
+      description: string;
+      detail?: string;
+      status: string;
+    }>;
+    totalCriticalIssues: number;
+    timestamp: string;
+  }
+  
+  const [healthSummary, setHealthSummary] = useState<HealthSummary | null>(null);
+  const [isRecheckingHealth, setIsRecheckingHealth] = useState(false);
+  const [influxdbConfigPresent, setInfluxdbConfigPresent] = useState(false);
+
+  // Runtime failures state
+  const { failures, dismissFailure, dismissAllFailures } = useRuntimeFailures();
+
+  // Health-check recoveries: components that self-resolved since the last
+  // check, surfaced independent of whether anyone saw the live banner (#215).
+  const { recoveries, acknowledgeRecoveries } = useHealthRecoveries();
+
+  // Historical data status state
+  interface HistoricalDataStatus {
+    isIncomplete: boolean;
+    missingHours: number[];
+    completedHours: number[];
+    totalMissing: number;
+    totalCompleted: number;
+    message: string;
+    timestamp: string;
+    dismissed: boolean;
+  }
+
+  const [historicalDataStatus, setHistoricalDataStatus] = useState<HistoricalDataStatus | null>(null);
+
+  // Handle historical warning dismissal — persisted server-side, keyed to
+  // today's date and the exact missing hours (matches useRuntimeFailures/
+  // useHealthRecoveries: call the API, then optimistically update state).
+  const handleDismissHistoricalWarning = useCallback(async () => {
+    try {
+      await api.post('/api/historical-data-status/dismiss');
+      setHistoricalDataStatus(prev => (prev ? { ...prev, dismissed: true } : prev));
+    } catch (err) {
+      console.error('Failed to dismiss historical data warning:', err);
+    }
+  }, []);
+
+  // Memoize the fetchData function to avoid recreation on each render
+  const fetchData = useCallback(async (isManualRefresh = false) => {
+    // Don't show loading state on background refreshes
+    if (isInitialLoad || isManualRefresh) {
+      onLoadingChange(true);
+    }
+    setError(null);
+
+    try {
+      // Fetch dashboard data, health summary, and historical data status concurrently
+      const [dashboardResponse, healthResponse, historicalResponse, settingsResponse] = await Promise.all([
+        api.get('/api/dashboard', {
+          params: { resolution: dataResolution, ...(dateParam ? { date: dateParam } : {}) },
+        }),
+        api.get('/api/dashboard-health-summary'),
+        api.get('/api/historical-data-status'),
+        api.get('/api/settings').catch(() => ({ data: null })),
+      ]);
+
+      const response = dashboardResponse;
+      
+      if (response?.data) {
+        if (response.data.error === 'initializing') {
+          // System just configured or restarting — init still running in background.
+          setIsInitializing(true);
+          setInitStatus(response.data.status || "");
+          setDashboardData(null);
+        } else if (response.data.error === 'incomplete_data') {
+          setIsInitializing(false);
+          // Still set the data to what we have (may be partial or empty)
+          setDashboardData(response.data);
+          // Show a warning but continue loading the page
+          setError(`Varning: ${response.data.message} Vissa delar av översikten kanske inte visas korrekt.`);
+        } else {
+          // Normal successful response
+          setIsInitializing(false);
+          setDashboardData(response.data);
+          setError(null);
+        }
+      } else {
+        throw new Error("Ingen data mottogs för översikten");
+      }
+
+      // Process health summary data
+      if (healthResponse?.data) {
+        setHealthSummary(healthResponse.data);
+      }
+
+      // Process historical data status (dismissed state comes from the backend)
+      if (historicalResponse?.data) {
+        setHistoricalDataStatus(historicalResponse.data);
+      }
+
+      if (settingsResponse?.data) {
+        setInfluxdbConfigPresent(settingsResponse.data.influxdbConfigPresent === true);
+      }
+
+
+
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : "Ett okänt fel inträffade";
+      setError(errorMessage);
+      console.error('Dashboard data fetch failed:', err);
+    } finally {
+      onLoadingChange(false);
+      setIsInitialLoad(false);
+    }
+  }, [isInitialLoad, onLoadingChange, dataResolution, dateParam]); // Add dependencies
+
+  // Manually re-run health checks (e.g. after fixing a sensor in Home Assistant)
+  // instead of waiting for the next periodic refresh.
+  const handleRecheckHealth = useCallback(async () => {
+    setIsRecheckingHealth(true);
+    try {
+      await api.post('/api/system-health/recheck');
+      await fetchData();
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : "Ett okänt fel inträffade";
+      setError(`Kontrollen misslyckades: ${errorMessage}`);
+      console.error('Health recheck failed:', err);
+    } finally {
+      setIsRecheckingHealth(false);
+    }
+  }, [fetchData]);
+
+  useEffect(() => {
+    fetchData();
+    // Refresh initialization progress more frequently than the daily charts.
+    const interval = setInterval(() => fetchData(), isInitializing ? 3000 : 60000);
+    return () => clearInterval(interval);
+  }, [fetchData, isInitializing]);
+
+  // Check if we have valid dashboard data
+  const hasValidData = dashboardData && dashboardData.hourlyData && dashboardData.hourlyData.length > 0;
+  const hasPartialData = dashboardData && dashboardData.error === 'incomplete_data';
+  const now = new Date();
+  const currentHour = now.getHours() + now.getMinutes() / 60;
+
+  return (
+    <div className="space-y-6">
+      <HouseEnergyLiveView periods={dashboardData?.hourlyData ?? []} date={dashboardData?.date} />
+      {/* InfluxDB deprecation notice (#722) — shown while an influxdb config block remains */}
+      <DeprecationBanner show={influxdbConfigPresent} />
+
+      {/* Warning Banner for Incomplete Data */}
+      {hasPartialData && (
+        <div className="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4 rounded">
+          <div className="flex items-center">
+            <div className="flex-shrink-0">
+              <AlertCircle className="h-5 w-5 text-yellow-400" aria-hidden="true" />
+            </div>
+            <div className="ml-3">
+              <p className="text-sm text-yellow-700">
+                {dashboardData?.message || "Vissa data saknas. Översikten kan visa ofullständig information."}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Critical Sensor Alert Banner (also covers a pending self-resolved recovery) */}
+      {healthSummary && (healthSummary.hasCriticalErrors || healthSummary.hasWarnings || recoveries.length > 0) && (
+        <AlertBanner
+          hasCriticalErrors={healthSummary.hasCriticalErrors}
+          hasWarnings={healthSummary.hasWarnings}
+          criticalIssues={healthSummary.criticalIssues}
+          totalCriticalIssues={healthSummary.totalCriticalIssues}
+          recoveries={recoveries}
+          onAcknowledgeRecoveries={acknowledgeRecoveries}
+          onRecheck={handleRecheckHealth}
+          isRechecking={isRecheckingHealth}
+          timestamp={healthSummary.timestamp}
+        />
+      )}
+
+      {/* Historical Data Warning Banner */}
+      {historicalDataStatus && historicalDataStatus.isIncomplete && !historicalDataStatus.dismissed && !isInitializing && (
+        <div className="bg-yellow-50 dark:bg-yellow-900/20 border-l-4 border-yellow-400 p-4 rounded shadow">
+          <div className="flex items-start">
+            <div className="flex-shrink-0">
+              <AlertCircle className="h-5 w-5 text-yellow-400" aria-hidden="true" />
+            </div>
+            <div className="ml-3 flex-1">
+              <h3 className="text-sm font-medium text-yellow-800 dark:text-yellow-200">
+                Ofullständig historik
+              </h3>
+              <div className="mt-2 text-sm text-yellow-700 dark:text-yellow-300">
+                <p>{historicalDataStatus.message}</p>
+                <p className="mt-1">
+                  Data saknas för {historicalDataStatus.totalMissing} timme{historicalDataStatus.totalMissing !== 1 ? 's' : ''}: {historicalDataStatus.missingHours.join(', ')}
+                </p>
+                <p className="mt-2 text-xs">
+                  Detta kan inträffa vid en ny installation innan det finns historik för dagens tidigare timmar. Översikten hoppar över dessa timmar och visar tillgängliga värden framåt. Optimeringen fortsätter normalt från aktuell timme.
+                </p>
+              </div>
+            </div>
+            <div className="ml-auto pl-3">
+              <button
+                onClick={handleDismissHistoricalWarning}
+                className="inline-flex rounded-md bg-yellow-50 dark:bg-yellow-900/20 p-1.5 text-yellow-500 hover:bg-yellow-100 dark:hover:bg-yellow-900/40 focus:outline-none focus:ring-2 focus:ring-yellow-600 focus:ring-offset-2"
+              >
+                <span className="sr-only">Kvittera</span>
+                <svg className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      
+      {/* Runtime Failure Alerts */}
+      <RuntimeFailureAlerts
+        failures={failures}
+        onDismiss={dismissFailure}
+        onDismissAll={dismissAllFailures}
+      />
+
+      {/* Initializing state — startup or backfill + schedule running in background */}
+      {isInitializing && (
+        <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 p-6 rounded-lg text-center">
+          <div className="flex flex-col items-center gap-3">
+            <div className="h-8 w-8 animate-spin rounded-full border-4 border-blue-400 border-t-transparent" />
+            <h3 className="text-sm font-medium text-blue-800 dark:text-blue-200">Startar systemet</h3>
+            {initStatus && (
+              <p className="text-sm font-medium text-blue-600 dark:text-blue-400">{initStatus}</p>
+            )}
+            <p className="text-xs text-blue-500 dark:text-blue-400">Detta kan ta upp till en minut efter start.</p>
+          </div>
+        </div>
+      )}
+
+      {/* Error Display */}
+      {error && !isInitializing && (
+        <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 p-4 rounded-lg">
+          <div className="flex items-center">
+            <AlertCircle className="h-5 w-5 text-red-400 mr-3" />
+            <div>
+              <h3 className="text-sm font-medium text-red-800 dark:text-red-200">Kunde inte hämta översikten</h3>
+              <p className="text-sm text-red-700 dark:text-red-300 mt-1">{error}</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      {hasValidData ? (
+        <>
+          {/* System Overview. For a past day SystemStatusCard shows only that
+              day's Cost & Savings; the live power/battery tiles are today-only. */}
+          <div className="space-y-6">
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">Systemöversikt</h2>
+              <SystemStatusCard date={dateParam} />
+            </div>
+          </div>
+
+          {/* Energy Flow Cards - Restructured section */}
+          <div className="space-y-6">
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">
+                Dagens energiflöden – uppmätt och prognos
+              </h2>
+              <EnergyFlowCards date={dateParam} />
+            </div>
+          </div>
+          
+          {/* Charts Section */}
+          <div className="space-y-6">
+            {/* Schedule */}
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">Schema</h2>
+              <BatteryModeTimeline
+                currentHour={currentHour}
+                date={dateParam}
+              />
+            </div>
+
+            {/* Energy Flow Chart */}
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">Energiflöde</h2>
+              <EnergyFlowChart
+                dailyViewData={dashboardData.hourlyData as any}
+                tomorrowData={dashboardData.tomorrowData as any}
+                currentHour={currentHour}
+                resolution={dataResolution}
+                showSellPrice={showSellPrice}
+                onShowSellPriceChange={setShowSellPrice}
+              />
+            </div>
+
+            {/* Battery SOC and Energy Flow */}
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-4">Batterinivå och energiflöden</h2>
+              <BatteryLevelChart
+                hourlyData={dashboardData.hourlyData as any}
+                tomorrowData={dashboardData.tomorrowData as any}
+                settings={settings}
+                resolution={dataResolution}
+              />
+            </div>
+          </div>
+        </>
+      ) : !isInitializing ? (
+        <div className="text-center py-8">
+          <AlertCircle className="h-12 w-12 text-gray-400 dark:text-gray-500 mx-auto mb-4" />
+          <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-2">Översiktsdata saknas</h3>
+          <p className="text-gray-600 dark:text-gray-400 mb-4">
+            Översikten behöver data för att visa diagram och analyser.
+          </p>
+          <button
+            onClick={() => fetchData(true)}
+            className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+          >
+            Försök igen
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
